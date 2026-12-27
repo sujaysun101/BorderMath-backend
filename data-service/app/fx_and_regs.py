@@ -41,17 +41,23 @@ FALLBACK_RATES = {
     "GEL": 2.72,
 }
 
-_fx_cache: dict[str, Any] = {"ts": 0.0, "rates": None, "source": "fallback"}
+_fx_cache: dict[str, Any] = {"ts": 0.0, "rates": None, "source": "fallback", "stale": True}
 _FX_TTL_SECONDS = 1800
 
 
 async def get_fx_rates() -> dict[str, Any]:
     now = time.time()
-    if _fx_cache["rates"] and (now - _fx_cache["ts"]) < _FX_TTL_SECONDS:
-        return {"rates": _fx_cache["rates"], "source": _fx_cache["source"], "updated_at": _fx_cache["ts"]}
+    if _fx_cache["rates"] and not _fx_cache.get("stale") and (now - _fx_cache["ts"]) < _FX_TTL_SECONDS:
+        return {
+            "rates": _fx_cache["rates"],
+            "source": _fx_cache["source"],
+            "updated_at": _fx_cache["ts"],
+            "stale": False,
+        }
 
     rates_map = dict(FALLBACK_RATES)
     source = "fallback"
+    fetched = False
     try:
         async with httpx.AsyncClient(timeout=4.0) as client:
             resp = await client.get("https://open.er-api.com/v6/latest/USD")
@@ -63,8 +69,19 @@ async def get_fx_rates() -> dict[str, Any]:
                         if code in live:
                             rates_map[code] = float(live[code])
                     source = "open.er-api.com"
+                    fetched = True
     except Exception:
         pass
+
+    if not fetched and _fx_cache["rates"] and _fx_cache["source"] != "fallback":
+        # Preserve the last known good live rates rather than overwriting with static fallbacks.
+        _fx_cache["stale"] = True
+        return {
+            "rates": _fx_cache["rates"],
+            "source": _fx_cache["source"],
+            "updated_at": _fx_cache["ts"],
+            "stale": True,
+        }
 
     formatted = [
         {
@@ -78,7 +95,8 @@ async def get_fx_rates() -> dict[str, Any]:
     _fx_cache["ts"] = now
     _fx_cache["rates"] = formatted
     _fx_cache["source"] = source
-    return {"rates": formatted, "source": source, "updated_at": now}
+    _fx_cache["stale"] = not fetched
+    return {"rates": formatted, "source": source, "updated_at": now, "stale": not fetched}
 
 
 REGULATION_DATABASE = [

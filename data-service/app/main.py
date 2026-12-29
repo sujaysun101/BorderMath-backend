@@ -28,7 +28,7 @@ from app.models import (
     VisaApplication,
     new_id,
 )
-from app.security import RequestContext, verify_internal_request
+from app.security import RequestContext, require_role, verify_internal_request
 
 Base.metadata.create_all(bind=engine)
 
@@ -36,6 +36,25 @@ app = FastAPI(title="BorderMath Multi-Tenant Data & Vault Service", version="1.0
 
 
 # ---- Helpers ----
+
+def _csv_cell(value: object) -> str:
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def _safe_tenant_vault_dir(tenant_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", tenant_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid tenant identifier")
+    base = VAULT_DIR.resolve()
+    target = (base / tenant_id).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid tenant storage path") from exc
+    return target
+
 
 def slugify(name: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "workspace"
@@ -318,6 +337,9 @@ def invite_member(
     ctx: RequestContext = Depends(verify_internal_request),
     db: Session = Depends(get_db),
 ):
+    require_role(ctx, "admin")
+    if payload.role == "owner" and ctx.role != "owner":
+        raise HTTPException(status_code=403, detail="Only workspace owners can assign owner role")
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
     if not user:
@@ -353,6 +375,9 @@ def update_member_role(
     ctx: RequestContext = Depends(verify_internal_request),
     db: Session = Depends(get_db),
 ):
+    require_role(ctx, "admin")
+    if payload.role == "owner" and ctx.role != "owner":
+        raise HTTPException(status_code=403, detail="Only workspace owners can promote to owner")
     m = (
         db.query(TenantMembership)
         .filter(TenantMembership.id == membership_id, TenantMembership.tenant_id == ctx.tenant_id)
@@ -372,6 +397,7 @@ def remove_member(
     ctx: RequestContext = Depends(verify_internal_request),
     db: Session = Depends(get_db),
 ):
+    require_role(ctx, "admin")
     m = (
         db.query(TenantMembership)
         .filter(TenantMembership.id == membership_id, TenantMembership.tenant_id == ctx.tenant_id)
@@ -393,6 +419,7 @@ def get_audit_logs(
     ctx: RequestContext = Depends(verify_internal_request),
     db: Session = Depends(get_db),
 ):
+    require_role(ctx, "admin")
     logs = (
         db.query(AuditLog)
         .filter(AuditLog.tenant_id == ctx.tenant_id)
@@ -851,13 +878,14 @@ async def upload_document(
     ctx: RequestContext = Depends(verify_internal_request),
     db: Session = Depends(get_db),
 ):
+    require_role(ctx, "member")
     content = await file.read()
     if len(content) > 15 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="File exceeds 15 MB limit")
 
     doc_id = new_id()
     safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", file.filename or "document.bin")
-    tenant_dir = VAULT_DIR / ctx.tenant_id
+    tenant_dir = _safe_tenant_vault_dir(ctx.tenant_id)
     tenant_dir.mkdir(parents=True, exist_ok=True)
     dest = tenant_dir / f"{doc_id}_{safe_name}"
     dest.write_bytes(content)
@@ -894,6 +922,7 @@ def download_document(
     ctx: RequestContext = Depends(verify_internal_request),
     db: Session = Depends(get_db),
 ):
+    require_role(ctx, "member")
     doc = (
         db.query(VaultDocument)
         .filter(VaultDocument.id == doc_id, VaultDocument.tenant_id == ctx.tenant_id)
@@ -910,6 +939,7 @@ def delete_document(
     ctx: RequestContext = Depends(verify_internal_request),
     db: Session = Depends(get_db),
 ):
+    require_role(ctx, "member")
     doc = (
         db.query(VaultDocument)
         .filter(VaultDocument.id == doc_id, VaultDocument.tenant_id == ctx.tenant_id)
@@ -940,24 +970,24 @@ def export_vault_csv(ctx: RequestContext = Depends(verify_internal_request), db:
     if profile:
         writer.writerow([
             "Passport",
-            ",".join(json.loads(profile.citizenships_json or "[]")),
+            _csv_cell(",".join(json.loads(profile.citizenships_json or "[]"))),
             "Primary Passport",
-            profile.passport_expiry.isoformat() if profile.passport_expiry else "",
-            profile.passport_number or "",
-            f"Alert threshold: {profile.passport_alert_threshold_months}m",
+            _csv_cell(profile.passport_expiry.isoformat() if profile.passport_expiry else ""),
+            _csv_cell(profile.passport_number or ""),
+            _csv_cell(f"Alert threshold: {profile.passport_alert_threshold_months}m"),
         ])
 
     for v in db.query(Visa).filter(Visa.tenant_id == ctx.tenant_id).all():
-        writer.writerow(["Visa", v.country_code, v.visa_type, v.expiry_date.isoformat(), "Active", v.notes or ""])
+        writer.writerow(["Visa", _csv_cell(v.country_code), _csv_cell(v.visa_type), _csv_cell(v.expiry_date.isoformat()), "Active", _csv_cell(v.notes or "")])
 
     for a in db.query(VisaApplication).filter(VisaApplication.tenant_id == ctx.tenant_id).all():
         writer.writerow([
             "VisaApplication",
-            a.country_code,
-            a.visa_type,
-            a.application_date.isoformat(),
-            f"{a.status} ({a.case_number or 'N/A'})",
-            a.notes or "",
+            _csv_cell(a.country_code),
+            _csv_cell(a.visa_type),
+            _csv_cell(a.application_date.isoformat()),
+            _csv_cell(f"{a.status} ({a.case_number or 'N/A'})"),
+            _csv_cell(a.notes or ""),
         ])
 
     buf.seek(0)

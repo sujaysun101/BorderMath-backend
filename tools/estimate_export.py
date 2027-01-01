@@ -9,6 +9,12 @@ class LineItem:
     quantity: float
     unit_price: float
 
+    def __post_init__(self):
+        if self.quantity < 0:
+            raise ValueError("quantity must be non-negative")
+        if self.unit_price < 0:
+            raise ValueError("unit_price must be non-negative")
+
     @property
     def total(self):
         return round(self.quantity * self.unit_price, 2)
@@ -19,6 +25,10 @@ class Estimate:
     client: str
     items: list = field(default_factory=list)
     tax_rate: float = 0.0
+
+    def __post_init__(self):
+        if self.tax_rate < 0:
+            raise ValueError("tax_rate must be non-negative")
 
 EXPORT_FIELDS = ["estimate_id", "client", "description", "quantity",
                  "unit_price", "line_total", "subtotal", "tax", "grand_total"]

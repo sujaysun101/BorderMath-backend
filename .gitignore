@@ -4,5 +4,8 @@ __pycache__/
 *.pyc
 data/
 .env
-.env.local
+.env.*
+!.env.example
 *.db
+*.pem
+*.key
